@@ -13,6 +13,7 @@
 - [快速开始](#快速开始)
 - [基本用法](#基本用法)
 - [高级功能](#高级功能)
+- [流式响应与大文件下载](#流式响应与大文件下载)
 - [文件上传](#文件上传)
 - [认证](#认证)
 - [配置选项](#配置选项)
@@ -27,6 +28,7 @@
 - ✅ **链式调用** - 流畅的 API 设计
 - ✅ **Curl 兼容** - 支持从 curl 命令创建请求
 - ✅ **文件上传** - 完整的 multipart/form-data 支持
+- ✅ **流式响应** - 支持按数据块处理响应体，适合大文件下载
 - ✅ **多值支持** - Headers 和 Query 参数支持多个相同的 key
 - ✅ **大小写不敏感** - 响应头大小写不敏感（符合 HTTP 规范）
 - ✅ **认证支持** - Basic、Bearer Token
@@ -229,6 +231,85 @@ boolean hasContentType = response.hasHeader("content-type");
 // 获取所有 Set-Cookie
 List<String> cookies = response.getCookies();
 ```
+
+## 🌊 流式响应与大文件下载
+
+JCurl 提供 `execStream(StreamHandler)`，可按数据块处理响应体，避免 `exec()` 将整个响应体缓存在内存中。该 API 适用于大文件下载、代理转发以及其他不需要一次性读取完整响应体的场景。
+
+### 基本用法
+
+```java
+import io.github.jsbxyyx.jcurl.JCurl;
+
+import java.io.BufferedOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.List;
+import java.util.Map;
+
+Path target = Paths.get("downloaded.zip");
+
+try (OutputStream output = new BufferedOutputStream(Files.newOutputStream(target))) {
+    JCurl.HttpResponseModel response = JCurl.create()
+        .url("https://example.com/large-file.zip")
+        .connectTimeout(10000)
+        .readTimeout(60000)
+        .followRedirects(true)
+        .get()
+        .execStream(new JCurl.StreamHandler() {
+            @Override
+            public void onStart(int statusCode, String statusMessage,
+                    Map<String, List<String>> headers) throws IOException {
+                if (statusCode < 200 || statusCode >= 300) {
+                    throw new IOException("Download failed, HTTP " + statusCode
+                        + " " + statusMessage);
+                }
+                // 可在这里读取响应头，例如 Content-Type、Content-Length。
+            }
+
+            @Override
+            public void onChunk(byte[] chunk) throws IOException {
+                // 每收到一块数据就写入目标文件，不在内存中拼接完整响应体。
+                output.write(chunk);
+            }
+
+            @Override
+            public void onComplete() throws IOException {
+                output.flush();
+            }
+        });
+
+    System.out.println("HTTP 状态码: " + response.getStatusCode());
+}
+```
+
+### StreamHandler 回调
+
+| 回调 | 说明 |
+|------|------|
+| `onStart(int statusCode, String statusMessage, Map<String, List<String>> headers)` | 响应头读取完成、响应体开始处理前调用；可检查状态码和响应头。默认实现为空。 |
+| `onChunk(byte[] chunk)` | 每读取到一块响应体数据时调用；必须实现。可将数据写入文件、输出流或下游连接。 |
+| `onComplete()` | 响应体读取完成后调用；默认实现为空，可用于刷新输出或完成后续处理。 |
+
+`onStart`、`onChunk` 和 `onComplete` 均允许抛出 `IOException`，异常会中断本次流式执行并由 `execStream` 向调用方抛出。`execStream` 返回 `HttpResponseModel`，可用于读取状态码、状态消息和响应头；响应体数据应在回调中处理，不要依赖 `getBody()` 或 `getBodyBytes()` 获取流式响应内容。
+
+### 使用自定义执行器
+
+如果需要使用自定义 HTTP 执行器，也可以调用 `execStream(HttpExecutor, StreamHandler)`：
+
+```java
+JCurl.HttpResponseModel response = JCurl.create()
+    .url("https://example.com/large-file.zip")
+    .get()
+    .execStream(myHttpExecutor, streamHandler);
+```
+
+其中 `myHttpExecutor` 实现 `JCurl.HttpExecutor`，`streamHandler` 实现 `JCurl.StreamHandler`。
+
+> 注意：`execStream` 是同步 API，回调在请求执行过程中被调用。回调应尽快处理数据，避免执行耗时的阻塞操作；如果要写入文件，请在调用前创建输出流，并在调用结束后关闭输出流（如上例所示）。
 
 ## 📤 文件上传
 
@@ -559,7 +640,17 @@ JCurl.HttpResponseModel response = JCurl.create()
 | `followRedirects(boolean)` | 是否跟随重定向 |
 | `insecure()` | 允许不安全的 SSL |
 | `retry(int)` | 重试次数 |
-| `exec()` | 执行请求 |
+| `exec()` | 执行请求并将响应体读取到 `HttpResponseModel` |
+| `execStream(StreamHandler)` | 执行请求并通过回调分块处理响应体 |
+| `execStream(HttpExecutor, StreamHandler)` | 使用指定执行器执行请求，并通过回调分块处理响应体 |
+
+### StreamHandler 回调方法
+
+| 方法 | 描述 |
+|------|------|
+| `onStart(int, String, Map<String, List<String>>)` | 响应开始时回调，提供状态码、状态消息和响应头；默认空实现 |
+| `onChunk(byte[])` | 接收响应体数据块；必须实现 |
+| `onComplete()` | 响应体处理完成时回调；默认空实现 |
 
 ### HttpResponseModel 方法
 
@@ -702,18 +793,23 @@ System.out.println("Headers: " + model.getHeaders());
 **A:** 这是 httpbin.org 的限制，实际应用中的后端（Spring Boot、Express 等）都能正确接收多个同名文件。
 
 ### Q: 如何处理大文件下载？
-**A:** 使用 `maxDownloadSize()` 限制大小：
+**A:** 使用提供的 `execStream(StreamHandler)`，在 `onChunk(byte[])` 中逐块写入文件，避免将整个文件加载到内存：
 
 ```java
-JCurl.HttpResponseModel response = JCurl.create()
-    .url("https://example.com/large-file.zip")
-    .maxDownloadSize(1024 * 1024 * 100)  // 限制 100MB
-    .get()
-    .exec();
-
-byte[] data = response.getBodyBytes();
-Files.write(Paths.get("downloaded.zip"), data);
+try (OutputStream output = Files.newOutputStream(Paths.get("downloaded.zip"))) {
+    JCurl.create()
+        .url("https://example.com/large-file.zip")
+        .get()
+        .execStream(new JCurl.StreamHandler() {
+            @Override
+            public void onChunk(byte[] chunk) throws IOException {
+                output.write(chunk);
+            }
+        });
+}
 ```
+
+需要校验 HTTP 状态码时，重写 `onStart(...)`；需要在下载完成后执行操作时，重写 `onComplete()`。`exec()` 和 `getBodyBytes()` 会将响应体保存在内存中，不建议用于超大文件下载。
 
 ## 🤝 贡献
 
